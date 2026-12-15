@@ -29,6 +29,8 @@ via the `salt-call` command.
 
 -> **Note:** The `salt-minion` package need only be installed, it does not need to be enabled as a service or configured with a Salt Master.
 
+-> **Note:** On Windows guests, `state_tree` and `pillar_tree` are packaged into a single zip archive, uploaded alongside the target directory (for example `C:/Windows/Temp/packer-provisioner-salt.zip`) and expanded with `Expand-Archive` (PowerShell 5.0 or later). This avoids transferring each file individually over WinRM, which is slow and can lose files if the connection drops. The archive is removed once expanded.
+
 ## Basic Example
 
 The example below is fully functional.

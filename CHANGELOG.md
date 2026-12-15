@@ -1,3 +1,11 @@
+## 0.7.1 (December 14th, 2026)
+### IMPROVEMENTS:
+* Go version updated to 1.26.11 and packer-plugin-sdk updated to v0.6.14
+* On Windows, `state_tree` and `pillar_tree` are uploaded as a single zip archive and expanded on the guest, rather than file by file over WinRM. This is much faster and avoids missing or truncated files when the WinRM connection is interrupted.
+
+### BUGFIXES:
+* Windows create / remove directory commands passed a PowerShell script block (`-Command {...}`) from cmd.exe, which PowerShell printed instead of running. Directories were therefore never created by the plugin, and `clean` never removed anything.
+
 ## 0.7.0 (September 15th, 2026)
 ### IMPROVEMENTS:
 * Go version updated to 1.26.8
@@ -13,7 +21,7 @@
 
 ## 0.5.6 (December 18th, 2025)
 ### IMPROVEMENTS:
-* Added the optional setting of 'log_level', which is used to control console messages from salt-call.
+* Added the optional setting of `log_level`, which is used to control console messages from salt-call.
 
 ## 0.5.5 (October 29th, 2025)
 ### IMPROVEMENTS:

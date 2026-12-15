@@ -7,6 +7,7 @@
 package salt
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"fmt"
@@ -36,9 +37,10 @@ var saltConfigMap = map[string]string{
 
 var saltCommandMap = map[string]string{
 	"cmdCreateDir_linux":        "mkdir -p '%s'",
-	"cmdCreateDir_windows":      "powershell.exe -ExecutionPolicy Bypass -OutputFormat Text -Command {New-Item -ItemType Directory -Path %s -Force}",
+	"cmdCreateDir_windows":      "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"New-Item -ItemType Directory -Path '%s' -Force | Out-Null\"",
 	"cmdDeleteDir_linux":        "rm -rf '%s'",
-	"cmdDeleteDir_windows":      "powershell.exe -ExecutionPolicy Bypass -OutputFormat Text -Command {Remove-Item -Recurse -Force %s}",
+	"cmdDeleteDir_windows":      "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath '%s' -Recurse -Force\"",
+	"cmdExtractArchive_windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '%s' -DestinationPath '%s' -Force; Remove-Item -LiteralPath '%s' -Force\"",
 	"cmdSaltCall_linux":         "sudo %ssalt-call --local --log-level=%s --file-root=%s state.apply %s",
 	"cmdSaltCall_windows":       "%ssalt-call --local --log-level=%s --file-root=%s state.apply %s",
 	"cmdSaltCallPillar_linux":   "sudo %ssalt-call --local --log-level=%s --file-root=%s --pillar-root=%s state.apply %s",
@@ -434,6 +436,9 @@ func (p *Provisioner) uploadSingleFile(ui packersdk.Ui, comm packersdk.Communica
 }
 
 func (p *Provisioner) uploadDir(ui packersdk.Ui, comm packersdk.Communicator, dst, src string) error {
+	if p.config.TargetOS == "windows" {
+		return p.uploadDirAsArchive(ui, comm, dst, src)
+	}
 	if err := p.createDir(ui, comm, dst); err != nil {
 		return err
 	}
@@ -442,6 +447,98 @@ func (p *Provisioner) uploadDir(ui packersdk.Ui, comm packersdk.Communicator, ds
 	}
 	ui.Say(fmt.Sprintf("Uploading local directory %s to remote directory %s", src, dst))
 	return comm.UploadDir(dst, src, nil)
+}
+
+// uploadDirAsArchive zips a local directory, uploads it as a single file and
+// expands it on the guest. Over WinRM every file is otherwise transferred as
+// many small base64 chunks, which is slow and leaves a large window for a
+// dropped connection to lose or truncate individual files.
+func (p *Provisioner) uploadDirAsArchive(ui packersdk.Ui, comm packersdk.Communicator, dst, src string) error {
+	archive, err := os.CreateTemp("", "packer-provisioner-salt-*.zip")
+	if err != nil {
+		return fmt.Errorf("error creating local archive: %s", err)
+	}
+	defer os.Remove(archive.Name())
+	defer archive.Close()
+
+	count, err := zipDir(src, archive)
+	if err != nil {
+		return fmt.Errorf("error archiving %s: %s", src, err)
+	}
+	if _, err := archive.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("error reading local archive: %s", err)
+	}
+	info, err := archive.Stat()
+	if err != nil {
+		return fmt.Errorf("error reading local archive: %s", err)
+	}
+
+	remoteArchive := strings.TrimRight(dst, "/\\") + ".zip"
+	ui.Say(fmt.Sprintf("Uploading local directory %s to remote directory %s as an archive (%d files, %d bytes)", src, dst, count, info.Size()))
+	if err := comm.Upload(remoteArchive, archive, nil); err != nil {
+		return fmt.Errorf("error uploading archive %s: %s", remoteArchive, err)
+	}
+
+	quoted := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	command := fmt.Sprintf(p.getCommand("cmdExtractArchive"), quoted(remoteArchive), quoted(dst), quoted(remoteArchive))
+	ui.Say(fmt.Sprintf("Expanding archive %s to %s", remoteArchive, dst))
+	cmd := &packersdk.RemoteCmd{Command: command}
+	if err := cmd.RunWithUi(context.TODO(), comm, ui); err != nil {
+		return err
+	}
+	if cmd.ExitStatus() != 0 {
+		return fmt.Errorf("non-zero exit status %d while expanding archive %s", cmd.ExitStatus(), remoteArchive)
+	}
+	return nil
+}
+
+// zipDir writes every file below src to w as a zip archive, using paths
+// relative to src, and returns the number of files written. Symlinks to files
+// are followed; symlinks to directories are not.
+func zipDir(src string, w io.Writer) (int, error) {
+	zw := zip.NewWriter(w)
+	count := 0
+	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if info, err = os.Stat(path); err != nil {
+				return err
+			}
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		header, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		header.Name = filepath.ToSlash(rel)
+		header.Method = zip.Deflate
+		f, err := zw.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		if _, err := io.Copy(f, in); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, zw.Close()
 }
 
 func (p *Provisioner) createDir(ui packersdk.Ui, comm packersdk.Communicator, dir string) error {

@@ -1,3 +1,19 @@
+## 1.0.0 (December 16th, 2026)
+### BREAKING CHANGES:
+* The deprecated `staging_directory` option is removed. Use `state_directory` instead.
+* The deprecated `env_var_format` option is removed. The environment variable format is now always chosen from the guest OS.
+* `target_os` is renamed to `os_type`.
+* Templates that still set any of these options will fail validation with an error naming the unsupported option.
+
+### IMPROVEMENTS:
+* A `winrm` (or `dockerWindowsContainer`) connection is now treated as Windows without probing the guest.
+* The guest OS probe timeout is raised from 10 to 60 seconds, and the PowerShell probe runs with `-NoProfile -NonInteractive`, so a slow first PowerShell start on a freshly installed Windows guest no longer fails the build.
+* When OS detection fails, the error now says how each probe failed (timed out, exit status and first line of stderr, or unexpected output).
+* `os_type` is validated in `Prepare()`, and must be `linux` or `windows` if used.
+
+### BUGFIXES:
+* `target_os` (now `os_type`) was ignored: OS detection always ran and overwrote it, so the workaround suggested by the detection error did not work. Setting `os_type` now skips detection.
+
 ## 0.7.1 (December 14th, 2026)
 ### IMPROVEMENTS:
 * Go version updated to 1.26.11 and packer-plugin-sdk updated to v0.6.14

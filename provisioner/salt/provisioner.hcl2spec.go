@@ -18,17 +18,15 @@ type FlatConfig struct {
 	PackerOnError       *string           `mapstructure:"packer_on_error" cty:"packer_on_error" hcl:"packer_on_error"`
 	PackerUserVars      map[string]string `mapstructure:"packer_user_variables" cty:"packer_user_variables" hcl:"packer_user_variables"`
 	PackerSensitiveVars []string          `mapstructure:"packer_sensitive_variables" cty:"packer_sensitive_variables" hcl:"packer_sensitive_variables"`
-	TargetOS            *string           `mapstructure:"target_os" cty:"target_os" hcl:"target_os"`
+	OSType              *string           `mapstructure:"os_type" cty:"os_type" hcl:"os_type"`
 	StateFiles          []string          `mapstructure:"state_files" cty:"state_files" hcl:"state_files"`
 	StateTree           *string           `mapstructure:"state_tree" cty:"state_tree" hcl:"state_tree"`
-	StagingDir          *string           `mapstructure:"staging_directory" cty:"staging_directory" hcl:"staging_directory"`
 	StateDir            *string           `mapstructure:"state_directory" cty:"state_directory" hcl:"state_directory"`
 	PillarFiles         []string          `mapstructure:"pillar_files" cty:"pillar_files" hcl:"pillar_files"`
 	PillarTree          *string           `mapstructure:"pillar_tree" cty:"pillar_tree" hcl:"pillar_tree"`
 	PillarDir           *string           `mapstructure:"pillar_directory" cty:"pillar_directory" hcl:"pillar_directory"`
 	Clean               *bool             `mapstructure:"clean" cty:"clean" hcl:"clean"`
 	EnvVars             []string          `mapstructure:"environment_vars" cty:"environment_vars" hcl:"environment_vars"`
-	EnvVarFormat        *string           `mapstructure:"env_var_format" cty:"env_var_format" hcl:"env_var_format"`
 	LogLevel            *string           `mapstructure:"log_level" cty:"log_level" hcl:"log_level"`
 }
 
@@ -52,17 +50,15 @@ func (*FlatConfig) HCL2Spec() map[string]hcldec.Spec {
 		"packer_on_error":            &hcldec.AttrSpec{Name: "packer_on_error", Type: cty.String, Required: false},
 		"packer_user_variables":      &hcldec.AttrSpec{Name: "packer_user_variables", Type: cty.Map(cty.String), Required: false},
 		"packer_sensitive_variables": &hcldec.AttrSpec{Name: "packer_sensitive_variables", Type: cty.List(cty.String), Required: false},
-		"target_os":                  &hcldec.AttrSpec{Name: "target_os", Type: cty.String, Required: false},
+		"os_type":                    &hcldec.AttrSpec{Name: "os_type", Type: cty.String, Required: false},
 		"state_files":                &hcldec.AttrSpec{Name: "state_files", Type: cty.List(cty.String), Required: false},
 		"state_tree":                 &hcldec.AttrSpec{Name: "state_tree", Type: cty.String, Required: false},
-		"staging_directory":          &hcldec.AttrSpec{Name: "staging_directory", Type: cty.String, Required: false},
 		"state_directory":            &hcldec.AttrSpec{Name: "state_directory", Type: cty.String, Required: false},
 		"pillar_files":               &hcldec.AttrSpec{Name: "pillar_files", Type: cty.List(cty.String), Required: false},
 		"pillar_tree":                &hcldec.AttrSpec{Name: "pillar_tree", Type: cty.String, Required: false},
 		"pillar_directory":           &hcldec.AttrSpec{Name: "pillar_directory", Type: cty.String, Required: false},
 		"clean":                      &hcldec.AttrSpec{Name: "clean", Type: cty.Bool, Required: false},
 		"environment_vars":           &hcldec.AttrSpec{Name: "environment_vars", Type: cty.List(cty.String), Required: false},
-		"env_var_format":             &hcldec.AttrSpec{Name: "env_var_format", Type: cty.String, Required: false},
 		"log_level":                  &hcldec.AttrSpec{Name: "log_level", Type: cty.String, Required: false},
 	}
 	return s

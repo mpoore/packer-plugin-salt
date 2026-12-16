@@ -55,17 +55,16 @@ type Config struct {
 	// Internal interpolation context, not user-configurable.
 	ctx interpolate.Context
 
-	// USER FACING CONFIGURATION
-	// The target OS that the workload is using. This value is used to determine whether a
-	// Windows or Linux OS is in use. If not specified, this value defaults to `linux`.
-	// Supported values for the selection are:
+	// The target OS that the workload is using. This value determines the paths, environment
+	// variable format and shell commands used on the guest. Supported values are:
 	//
 	// `linux` - This denotes that the target runs a Linux or Unix operating system.
 	// `windows` - This denotes that the target runs a Windows operating system.
 	//
-	// Presently this option determines some of the defaults used by the provisioner.
-	// NOTE: Deprecated. A Linux OS is assumed by default, but the provisioner will try to detect a Windows OS using PowerShell.
-	TargetOS string `mapstructure:"target_os"`
+	// If not specified, the provisioner detects the guest OS: a `winrm` connection is treated
+	// as Windows, and otherwise the guest is probed using PowerShell and `uname`. Setting this
+	// option skips detection entirely, which is useful if detection fails or is slow.
+	OSType string `mapstructure:"os_type"`
 
 	// The individual state files to be applied by Salt. These files must exist on
 	// your local system where Packer is executing. State files are applied in the order
@@ -82,13 +81,9 @@ type Config struct {
 	// For more details about states and highstates, refer to the [Salt documentation](https://docs.saltproject.io/en/latest/topics/tutorials/starting_states.html).
 	StateTree string `mapstructure:"state_tree"`
 
-	// Directory where files will be uploaded to on the target system.
-	// NOTE: Deprecated. Use state_directory instead.
-	StagingDir string `mapstructure:"staging_directory"`
-
 	// The directory where state files will be uploaded to on the target system. Packer requires write
 	// permissions in this directory. Default values are used if this option is not set.
-	// The default value used will depend on the value of `target_os`. The default for Linux systems is:
+	// The default value used will depend on the value of `os_type`. The default for Linux systems is:
 	//
 	// ```
 	// /tmp/packer-provisioner-salt
@@ -121,7 +116,7 @@ type Config struct {
 
 	// The directory where pillar files will be uploaded to on the target system. Packer requires write
 	// permissions in this directory. Default values are used if this option is not set.
-	// The default value used will depend on the value of `target_os`. The default for Linux systems is:
+	// The default value used will depend on the value of `os_type`. The default for Linux systems is:
 	//
 	// ```
 	// /tmp/packer-provisioner-salt-pillar
@@ -164,10 +159,6 @@ type Config struct {
 	// ```
 	EnvVars []string `mapstructure:"environment_vars"`
 
-	// Format string for environment variables. Default: "VARNAME='VARVALUE' ".
-	// NOTE: Deprecated.
-	EnvVarFormat string `mapstructure:"env_var_format"`
-
 	// The log level used by salt-call for console messages.
 	// The default for salt-call is 'warning', however this plugin uses the default of 'error'.
 	// Possible valid values for salt-call are: all, garbage, trace, debug, info, warning, error, quiet.
@@ -181,7 +172,23 @@ type Provisioner struct {
 	generatedData    map[string]interface{}
 	userSetStateDir  bool
 	userSetPillarDir bool
-	userSetEnvFormat bool
+	userSetOSType    bool
+	// probeTimeout bounds each guest OS / Salt version probe. Zero means
+	// defaultProbeTimeout; tests override it to keep timeouts fast.
+	probeTimeout time.Duration
+}
+
+// defaultProbeTimeout is generous on purpose: the first PowerShell launch on a
+// freshly installed Windows guest can take well over 10 seconds while .NET
+// compiles native images and Defender scans the assemblies it loads. A slow
+// probe costs a little time once; a timed-out probe fails the whole build.
+const defaultProbeTimeout = 60 * time.Second
+
+// Connection types that can only reach a Windows guest. "ssh" is deliberately
+// absent: Windows Server 2019 and later ship OpenSSH, so it proves nothing.
+var windowsConnTypes = map[string]bool{
+	"winrm":                  true,
+	"dockerWindowsContainer": true,
 }
 
 // ----------------------------------------------------------------------------
@@ -204,11 +211,17 @@ func (p *Provisioner) Prepare(raws ...interface{}) error {
 	var errs *packersdk.MultiError
 
 	// Set default values
-	// TODO: p.config.TargetOS to be deprecated
-	if p.config.TargetOS == "" {
-		p.config.TargetOS = "linux"
+	// A user-supplied os_type overrides detection in Provision(). When it's
+	// absent, "linux" is only a placeholder for the defaults computed below,
+	// which are recalculated once the real OS is known.
+	if p.config.OSType == "" {
+		p.config.OSType = "linux"
 	} else {
-		p.config.TargetOS = strings.ToLower(p.config.TargetOS)
+		p.config.OSType = strings.ToLower(p.config.OSType)
+		p.userSetOSType = true
+		if p.config.OSType != "linux" && p.config.OSType != "windows" {
+			errs = packersdk.MultiErrorAppend(errs, fmt.Errorf("permitted value for os_type is one of: linux, windows"))
+		}
 	}
 	if p.config.EnvVars == nil {
 		p.config.EnvVars = []string{}
@@ -219,20 +232,8 @@ func (p *Provisioner) Prepare(raws ...interface{}) error {
 	if p.config.PillarFiles == nil {
 		p.config.PillarFiles = []string{}
 	}
-	// TODO: p.config.EnvVarFormat to be deprecated
-	if p.config.EnvVarFormat == "" {
-		p.config.EnvVarFormat = p.getConfig("configEnvFormat")
-	} else {
-		p.userSetEnvFormat = true
-	}
-	// TODO: p.config.StagingDir to be deprecated
 	if p.config.StateDir == "" {
-		if p.config.StagingDir != "" {
-			p.config.StateDir = p.config.StagingDir
-			p.userSetStateDir = true
-		} else {
-			p.config.StateDir = p.getConfig("configStateDir")
-		}
+		p.config.StateDir = p.getConfig("configStateDir")
 	} else {
 		p.userSetStateDir = true
 	}
@@ -325,12 +326,16 @@ func (p *Provisioner) Provision(ctx context.Context, ui packersdk.Ui, comm packe
 	ui.Say(fmt.Sprintf("============================================"))
 	ui.Say(fmt.Sprintf("Salt provisioner plugin version: %s", version.PluginVersion))
 
-	// Detect guest OS
-	detectedOS, err := p.detectGuestOS(comm, ui)
-	if err != nil {
-		return err
+	// Determine guest OS, unless the user told us
+	if p.userSetOSType {
+		ui.Say(fmt.Sprintf("Salt provisioner guest OS type:  %s (from os_type)", p.config.OSType))
+	} else {
+		detectedOS, err := p.detectGuestOS(comm, ui)
+		if err != nil {
+			return err
+		}
+		p.config.OSType = detectedOS
 	}
-	p.config.TargetOS = detectedOS
 
 	// Detect Salt version
 	var saltVer string = p.detectSaltVersion(comm, ui)
@@ -340,9 +345,6 @@ func (p *Provisioner) Provision(ctx context.Context, ui packersdk.Ui, comm packe
 	// Re-apply OS-dependent defaults now that the real OS is known.
 	// These were set during Prepare() using the linux fallback; if the user
 	// didn't explicitly configure them, recalculate for the detected OS.
-	if !p.userSetEnvFormat {
-		p.config.EnvVarFormat = p.getConfig("configEnvFormat")
-	}
 	if !p.userSetStateDir {
 		p.config.StateDir = p.getConfig("configStateDir")
 	}
@@ -436,7 +438,7 @@ func (p *Provisioner) uploadSingleFile(ui packersdk.Ui, comm packersdk.Communica
 }
 
 func (p *Provisioner) uploadDir(ui packersdk.Ui, comm packersdk.Communicator, dst, src string) error {
-	if p.config.TargetOS == "windows" {
+	if p.config.OSType == "windows" {
 		return p.uploadDirAsArchive(ui, comm, dst, src)
 	}
 	if err := p.createDir(ui, comm, dst); err != nil {
@@ -655,23 +657,24 @@ func (p *Provisioner) executeSaltState(ui packersdk.Ui, comm packersdk.Communica
 // ----------------------------------------------------------------------------
 func (p *Provisioner) getCommand(valueName string) string {
 
-	valueName = valueName + "_" + p.config.TargetOS
+	valueName = valueName + "_" + p.config.OSType
 	return saltCommandMap[valueName]
 }
 
 func (p *Provisioner) getConfig(valueName string) string {
 
-	valueName = valueName + "_" + p.config.TargetOS
+	valueName = valueName + "_" + p.config.OSType
 	return saltConfigMap[valueName]
 }
 
 func (p *Provisioner) createFlattenedEnvVars() string {
 	keys, envVars := p.escapeEnvVars()
 
-	// Re-assemble vars into specified format and flatten
+	// Re-assemble vars into the guest OS's format and flatten
+	format := p.getConfig("configEnvFormat")
 	var flattened string
 	for _, key := range keys {
-		flattened += fmt.Sprintf(p.config.EnvVarFormat, key, envVars[key])
+		flattened += fmt.Sprintf(format, key, envVars[key])
 	}
 
 	return flattened
@@ -702,54 +705,98 @@ func (p *Provisioner) escapeEnvVars() ([]string, map[string]string) {
 // Guest OS helper methods
 // ----------------------------------------------------------------------------
 // runGuestProbe runs a remote command with a timeout and returns its trimmed
-// stdout. ok is false if the command couldn't be started, exited non-zero, or
-// timed out - any of which mean the probe gave no usable signal.
-func (p *Provisioner) runGuestProbe(comm packersdk.Communicator, command string) (result string, ok bool) {
-	ctx := context.TODO()
+// stdout. A non-nil error means the probe gave no usable signal; it says why
+// (couldn't start, non-zero exit, or timed out) so failures can be diagnosed.
+func (p *Provisioner) runGuestProbe(comm packersdk.Communicator, command string) (string, error) {
+	timeout := p.probeTimeout
+	if timeout == 0 {
+		timeout = defaultProbeTimeout
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	cmd := &packersdk.RemoteCmd{Command: command}
 
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard // discard noisy errors
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 
 	if err := comm.Start(ctx, cmd); err != nil {
-		return "", false
+		return "", fmt.Errorf("could not be started: %w", err)
 	}
 
 	done := make(chan int, 1)
 	go func() {
-		exitStatus := cmd.Wait() // returns int, not error
-		done <- exitStatus
+		done <- cmd.Wait() // returns the exit status, not an error
 	}()
 
 	select {
 	case exitStatus := <-done:
 		if exitStatus != 0 {
-			return "", false
+			msg := fmt.Sprintf("exited with status %d", exitStatus)
+			if detail := firstLine(stderr.String()); detail != "" {
+				msg += ": " + detail
+			}
+			return "", fmt.Errorf("%s", msg)
 		}
-	case <-time.After(10 * time.Second): // configurable timeout
-		return "", false
+	case <-time.After(timeout):
+		return "", fmt.Errorf("timed out after %s", timeout)
 	}
 
-	return strings.TrimSpace(out.String()), true
+	return strings.TrimSpace(stdout.String()), nil
 }
 
-// detectGuestOS positively probes for both Windows and Linux rather than
+// firstLine returns the first non-blank line of s, trimmed and truncated, for
+// use in short diagnostic messages.
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			if len(line) > 200 {
+				line = line[:200] + "..."
+			}
+			return line
+		}
+	}
+	return ""
+}
+
+const (
+	probeWindowsCmd = "powershell -NoProfile -NonInteractive -Command [System.Environment]::OSVersion.Platform"
+	probeLinuxCmd   = "uname -s"
+)
+
+// detectGuestOS first checks whether the connection type can only mean
+// Windows, then positively probes for both Windows and Linux rather than
 // assuming Linux whenever the Windows probe fails - a failed/timed-out probe
 // is not evidence of anything, so guessing wrong here would silently corrupt
 // paths, env var format, and shell syntax for the rest of the run.
 func (p *Provisioner) detectGuestOS(comm packersdk.Communicator, ui packersdk.Ui) (string, error) {
-	if result, ok := p.runGuestProbe(comm, "powershell -Command [System.Environment]::OSVersion.Platform"); ok && result == "Win32NT" {
-		ui.Say("Salt provisioner guest OS type:  windows")
+	// Not every builder populates ConnType, so treat it as a hint only.
+	if connType, ok := p.generatedData["ConnType"].(string); ok && windowsConnTypes[connType] {
+		ui.Say(fmt.Sprintf("Salt provisioner guest OS type:  windows (from %s communicator)", connType))
 		return "windows", nil
 	}
 
-	if result, ok := p.runGuestProbe(comm, "uname -s"); ok && strings.EqualFold(result, "Linux") {
-		ui.Say("Salt provisioner guest OS type:  linux")
-		return "linux", nil
+	winResult, winErr := p.runGuestProbe(comm, probeWindowsCmd)
+	if winErr == nil {
+		if winResult == "Win32NT" {
+			ui.Say("Salt provisioner guest OS type:  windows")
+			return "windows", nil
+		}
+		winErr = fmt.Errorf("returned unexpected output %q", firstLine(winResult))
 	}
 
-	return "", fmt.Errorf("could not reliably detect guest OS type; set target_os explicitly")
+	linResult, linErr := p.runGuestProbe(comm, probeLinuxCmd)
+	if linErr == nil {
+		if strings.EqualFold(linResult, "Linux") {
+			ui.Say("Salt provisioner guest OS type:  linux")
+			return "linux", nil
+		}
+		linErr = fmt.Errorf("returned unexpected output %q", firstLine(linResult))
+	}
+
+	return "", fmt.Errorf("could not reliably detect guest OS type; set os_type explicitly "+
+		"(Windows probe %v; Linux probe %v)", winErr, linErr)
 }
 
 // detectSaltVersion returns the installed Salt version and codename, e.g.
@@ -759,8 +806,8 @@ func (p *Provisioner) detectGuestOS(comm packersdk.Communicator, ui packersdk.Ui
 func (p *Provisioner) detectSaltVersion(comm packersdk.Communicator, ui packersdk.Ui) string {
 	command := p.getCommand("cmdSaltVer")
 
-	result, ok := p.runGuestProbe(comm, command)
-	if !ok {
+	result, err := p.runGuestProbe(comm, command)
+	if err != nil {
 		ui.Say("Could not detect the installed Salt version, continuing anyway")
 		return "unknown"
 	}

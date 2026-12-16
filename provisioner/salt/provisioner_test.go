@@ -94,7 +94,7 @@ func TestUploadDirWindowsUploadsSingleArchiveAndExpandsIt(t *testing.T) {
 		"top.sls":              "base: {}",
 		"hardening/crypto.sls": "crypto",
 	})
-	p := &Provisioner{config: Config{TargetOS: "windows"}}
+	p := &Provisioner{config: Config{OSType: "windows"}}
 	comm := &packersdk.MockCommunicator{}
 	ui := packersdk.TestUi(t)
 
@@ -127,7 +127,7 @@ func TestUploadDirWindowsUploadsSingleArchiveAndExpandsIt(t *testing.T) {
 
 func TestUploadDirWindowsFailsWhenExtractFails(t *testing.T) {
 	src := writeTree(t, map[string]string{"top.sls": "base: {}"})
-	p := &Provisioner{config: Config{TargetOS: "windows"}}
+	p := &Provisioner{config: Config{OSType: "windows"}}
 	comm := &packersdk.MockCommunicator{StartExitStatus: 1}
 
 	if err := p.uploadDir(packersdk.TestUi(t), comm, "C:/Windows/Temp/packer-provisioner-salt", src); err == nil {
@@ -137,7 +137,7 @@ func TestUploadDirWindowsFailsWhenExtractFails(t *testing.T) {
 
 func TestUploadDirLinuxStillUsesUploadDir(t *testing.T) {
 	src := writeTree(t, map[string]string{"top.sls": "base: {}"})
-	p := &Provisioner{config: Config{TargetOS: "linux"}}
+	p := &Provisioner{config: Config{OSType: "linux"}}
 	comm := &packersdk.MockCommunicator{}
 
 	if err := p.uploadDir(packersdk.TestUi(t), comm, "/tmp/packer-provisioner-salt", src); err != nil {
